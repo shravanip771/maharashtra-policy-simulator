@@ -328,6 +328,382 @@ def test_gemini_provider_network_failure_fallback_to_stub():
     print("PASS: test_gemini_provider_network_failure_fallback_to_stub")
 
 
+def test_application_intention_adjustment_defaults_clamping_and_sanitization():
+    """Verifies default=0.0, clamping to [-0.15, +0.15], invalid input sanitization, and round-trip serialization."""
+    # 1. Default adjustment is zero
+    default_out = PersonaReasoningOutput(
+        persona_id="ADJ-01",
+        perceived_awareness=0.6,
+        perceived_benefit=0.7,
+        application_intention="Will apply.",
+        completion_confidence="High",
+        main_barriers=[],
+        reasoning="Looks helpful.",
+        recommended_next_action="SUBMIT_APPLICATION",
+    )
+    assert default_out.application_intention_adjustment == 0.0
+    serialized = default_out.to_dict()
+    assert serialized["application_intention_adjustment"] == 0.0
+    assert PersonaReasoningOutput.from_dict(serialized).application_intention_adjustment == 0.0
+
+    # 2. Positive and negative clamping
+    pos_clamped = PersonaReasoningOutput.from_dict({"persona_id": "ADJ-02", "application_intention_adjustment": 0.85})
+    assert pos_clamped.application_intention_adjustment == 0.15
+
+    neg_clamped = PersonaReasoningOutput.from_dict({"persona_id": "ADJ-03", "application_intention_adjustment": -0.92})
+    assert neg_clamped.application_intention_adjustment == -0.15
+
+    in_range = PersonaReasoningOutput.from_dict({"persona_id": "ADJ-04", "application_intention_adjustment": -0.075})
+    assert in_range.application_intention_adjustment == -0.075
+    assert PersonaReasoningOutput.from_dict(in_range.to_dict()).application_intention_adjustment == -0.075
+
+    # 3. Boolean, non-numeric, NaN, and infinity normalized safely to 0.0
+    for bad_val in [True, False, "not_a_number", None, float("nan"), float("inf"), float("-inf"), [0.1], {"v": 0.1}]:
+        sanitized = PersonaReasoningOutput.from_dict({"persona_id": "ADJ-BAD", "application_intention_adjustment": bad_val})
+        assert sanitized.application_intention_adjustment == 0.0, f"Failed for {bad_val!r}"
+        direct = PersonaReasoningOutput(
+            persona_id="ADJ-DIRECT",
+            perceived_awareness=0.5,
+            perceived_benefit=0.5,
+            application_intention="Test",
+            completion_confidence="Moderate",
+            main_barriers=[],
+            reasoning="Test",
+            recommended_next_action="EVALUATE",
+            application_intention_adjustment=bad_val,  # type: ignore[arg-type]
+        )
+        assert direct.application_intention_adjustment == 0.0, f"Direct init failed for {bad_val!r}"
+
+    print("PASS: test_application_intention_adjustment_defaults_clamping_and_sanitization")
+
+
+def test_stub_provider_always_returns_zero_adjustment():
+    """Verifies StubLLMProvider always returns application_intention_adjustment == 0.0."""
+    stub = StubLLMProvider()
+    for is_elig in (True, False):
+        student = create_sample_student(f"STUB-{is_elig}", is_eligible=is_elig)
+        policy_eval = RajarshiShahuPolicyEngine.evaluate_eligibility(student)
+        agent = PersonaAgent(persona=student, llm_provider=stub)
+        metrics = agent.compute_baseline_metrics(policy_eval)
+        out = stub.generate_persona_reasoning(student, policy_eval, metrics)
+        assert out.application_intention_adjustment == 0.0
+
+    print("PASS: test_stub_provider_always_returns_zero_adjustment")
+
+
+def test_gemini_ineligible_persona_cannot_receive_adjustment():
+    """Verifies ineligible personas always get application_intention_adjustment == 0.0 even if Gemini returns non-zero."""
+    ineligible_student = create_sample_student("INELIG-ADJ", is_eligible=False)
+    policy_eval = RajarshiShahuPolicyEngine.evaluate_eligibility(ineligible_student)
+    assert policy_eval.is_eligible is False
+
+    provider = GeminiLLMProvider(api_key="mock_key", fallback_to_stub=False)
+    metrics = PersonaAgent(ineligible_student, provider).compute_baseline_metrics(policy_eval)
+
+    for raw_adj in (0.15, -0.10):
+        mock_body = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": json.dumps({
+                            "persona_id": "INELIG-ADJ",
+                            "perceived_awareness": 0.7,
+                            "perceived_benefit": 0.0,
+                            "application_intention": "Cannot apply.",
+                            "application_intention_adjustment": raw_adj,
+                            "completion_confidence": "Low",
+                            "main_barriers": ["Ineligible"],
+                            "reasoning": "Not eligible.",
+                            "recommended_next_action": "SUBMIT_APPLICATION"
+                        })
+                    }]
+                }
+            }]
+        }
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps(mock_body).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            out = provider.generate_persona_reasoning(ineligible_student, policy_eval, metrics)
+            assert out.application_intention_adjustment == 0.0
+            assert out.recommended_next_action == "ABANDON_APPLICATION"
+
+    print("PASS: test_gemini_ineligible_persona_cannot_receive_adjustment")
+
+
+def test_gemini_malformed_responses_fallback_safely():
+    """Verifies malformed JSON, non-dict JSON, and unexpected candidate structures fall back safely to StubLLMProvider."""
+    student = create_sample_student("MALFORMED-01", is_eligible=True)
+    policy_eval = RajarshiShahuPolicyEngine.evaluate_eligibility(student)
+    provider = GeminiLLMProvider(api_key="mock_key", fallback_to_stub=True)
+    metrics = PersonaAgent(student, provider).compute_baseline_metrics(policy_eval)
+
+    malformed_payloads = [
+        {"candidates": [{"content": {"parts": [{"text": "not valid json at all {{{"}]}}]},
+        {"candidates": [{"content": {"parts": [{"text": "[1, 2, 3]"}]}}]},
+        {"candidates": []},
+        {"unexpected_root": {}},
+    ]
+
+    for body in malformed_payloads:
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps(body).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            out = provider.generate_persona_reasoning(student, policy_eval, metrics)
+            assert out.persona_id == "MALFORMED-01"
+            assert out.application_intention_adjustment == 0.0
+            assert out.recommended_next_action == "SUBMIT_APPLICATION"
+
+    print("PASS: test_gemini_malformed_responses_fallback_safely")
+
+
+def test_prompt_includes_recent_memory_and_omits_predetermined_flags():
+    """Verifies recent memory (last 5 relevant events) is included in prompt and predetermined flags are omitted."""
+    student = create_sample_student("MEM-01", is_eligible=True)
+    for step_i in range(1, 8):
+        student.record_memory(
+            step=step_i,
+            event_type="RECEIVED_PEER_INTERACTION",
+            details={"peer_id": f"PEER-{step_i}", "topic": "SCHEME_AWARENESS", "state_changed": True},
+        )
+    # Also record an unrelated/noisy event type that should not displace relevant events
+    student.record_memory(step=99, event_type="INTERNAL_DEBUG_NOISE", details={"raw": "ignore"})
+
+    policy_eval = RajarshiShahuPolicyEngine.evaluate_eligibility(student)
+    metrics = PersonaAgent(student).compute_baseline_metrics(policy_eval)
+    prompt = build_persona_reasoning_prompt(student, policy_eval, metrics)
+    user_json = json.loads(prompt["user"])
+
+    # Predetermined flags must NOT appear in prompt metrics
+    calc_metrics = user_json["deterministic_calculated_metrics"]
+    assert "will_attempt_application" not in calc_metrics
+    assert "will_complete_application" not in calc_metrics
+    assert "application_probability" in calc_metrics
+
+    # Recent memory must contain exactly the last 5 relevant events (steps 3..7)
+    recent_mem = user_json["recent_memory"]
+    assert len(recent_mem) == 5
+    assert [m["step"] for m in recent_mem] == [3, 4, 5, 6, 7]
+    assert all(m["event_type"] == "RECEIVED_PEER_INTERACTION" for m in recent_mem)
+    assert "application_intention_adjustment" in user_json["required_json_schema"]
+
+    print("PASS: test_prompt_includes_recent_memory_and_omits_predetermined_flags")
+
+
+class _FixedAdjustmentProvider(BaseLLMProvider):
+    """Deterministic test provider returning a fixed application_intention_adjustment."""
+
+    def __init__(self, adjustment: float):
+        self.adjustment = adjustment
+        self._stub = StubLLMProvider()
+
+    def generate_persona_reasoning(
+        self,
+        persona: StudentPersona,
+        policy_eval: PolicyEvaluationResult,
+        metrics: PersonaCalculatedMetrics,
+    ) -> PersonaReasoningOutput:
+        out = self._stub.generate_persona_reasoning(persona, policy_eval, metrics)
+        out.application_intention_adjustment = self.adjustment
+        return out
+
+    def generate_peer_interaction(
+        self,
+        sender: StudentPersona,
+        sender_eval: PolicyEvaluationResult,
+        receiver: StudentPersona,
+        receiver_eval: PolicyEvaluationResult,
+        topic: str,
+        step_index: int,
+    ):
+        return self._stub.generate_peer_interaction(
+            sender, sender_eval, receiver, receiver_eval, topic, step_index
+        )
+
+
+def _create_borderline_student(
+    persona_id: str,
+    initial_awareness: float = 0.25,
+    document_readiness: float = 0.55,
+    digital_literacy: float = 0.60,
+    is_eligible: bool = True,
+) -> StudentPersona:
+    """Creates a deterministic student near the 0.45 attempt threshold with comp_prob >= 0.50."""
+    return StudentPersona(
+        persona_id=persona_id,
+        name="Rohan Deshmukh",
+        age=20,
+        gender="Male",
+        district="Dhule",
+        is_maharashtra_domicile=True,
+        family_income=180000.0 if is_eligible else 950000.0,
+        caste_category="General-EBC",
+        first_generation_learner=False,
+        parental_education_level="Secondary",
+        course_name="B.Tech Mechanical Engineering",
+        course_level="Undergraduate",
+        is_professional_course=True,
+        institution_type=InstitutionType.PRIVATE_UNAIDED,
+        admission_mode=AdmissionMode.CAP if is_eligible else AdmissionMode.MANAGEMENT_QUOTA,
+        annual_tuition_fee=90000.0,
+        attendance_percentage=85.0,
+        previous_year_passed=True,
+        previous_year_percentage=70.0,
+        academic_gap_years=0,
+        digital_literacy=digital_literacy,
+        initial_awareness=initial_awareness,
+        document_readiness=document_readiness,
+        financial_urgency=0.50,
+        peer_network_support=0.40,
+        personality=PersonalityTraits(
+            patience=0.50,
+            diligence=0.70,
+            risk_aversion=0.50,
+            self_advocacy=0.40,
+        ),
+    )
+
+
+def test_engine_adjustment_crosses_attempt_threshold_up_and_down():
+    """Verifies positive/negative adjustments move application_probability across 0.45 without altering completion_probability."""
+    # 1. Positive nudge pushes borderline student above 0.45
+    s_below = _create_borderline_student("THRESH-UP", initial_awareness=0.15, document_readiness=0.55)
+    stub_res = SimulationEngine(llm_provider=StubLLMProvider()).run_step(_create_borderline_student("THRESH-UP", initial_awareness=0.15, document_readiness=0.55))
+    assert stub_res.application_probability < 0.45
+    assert stub_res.attempted_application is False
+
+    pos_res = SimulationEngine(llm_provider=_FixedAdjustmentProvider(0.12)).run_step(s_below)
+    assert pos_res.application_probability == round(stub_res.application_probability + 0.12, 4)
+    assert pos_res.application_probability >= 0.45
+    assert pos_res.attempted_application is True
+    assert pos_res.completion_probability == stub_res.completion_probability
+    assert pos_res.awareness_score == stub_res.awareness_score
+    assert pos_res.perceived_benefit_score == stub_res.perceived_benefit_score
+    assert pos_res.completed_application is True
+    assert pos_res.benefit_received is True
+    assert pos_res.final_simulation_state == "BENEFIT_RECEIVED"
+
+    # 2. Negative nudge pushes borderline student below 0.45
+    s_above = _create_borderline_student("THRESH-DOWN", initial_awareness=0.45, document_readiness=0.60)
+    stub_above = SimulationEngine(llm_provider=StubLLMProvider()).run_step(_create_borderline_student("THRESH-DOWN", initial_awareness=0.45, document_readiness=0.60))
+    assert stub_above.application_probability >= 0.45
+    assert stub_above.attempted_application is True
+
+    neg_res = SimulationEngine(llm_provider=_FixedAdjustmentProvider(-0.12)).run_step(s_above)
+    assert neg_res.application_probability == round(stub_above.application_probability - 0.12, 4)
+    assert neg_res.application_probability < 0.45
+    assert neg_res.attempted_application is False
+    assert neg_res.completed_application is False
+    assert neg_res.benefit_received is False
+    assert neg_res.completion_probability == stub_above.completion_probability
+    assert neg_res.final_simulation_state in ("EVALUATING", "DROPPED_OUT")
+
+    print("PASS: test_engine_adjustment_crosses_attempt_threshold_up_and_down")
+
+
+def test_engine_adjustment_bounds_zero_and_ineligible_safeguards():
+    """Verifies [0.0, 0.98] clamping, zero-adjustment identity, and ineligible immunity."""
+    from simulation.engine import apply_intention_adjustment
+
+    # 1. Upper bound 0.98 and lower bound 0.0
+    high_student = create_sample_student("BOUND-HIGH", is_eligible=True)
+    high_student.initial_awareness = 1.0
+    high_student.document_readiness = 1.0
+    high_student.peer_network_support = 1.0
+    high_student.digital_literacy = 1.0
+    high_student.personality.self_advocacy = 1.0
+    high_res = SimulationEngine(llm_provider=_FixedAdjustmentProvider(0.15)).run_step(high_student)
+    assert 0.0 <= high_res.application_probability <= 0.98
+
+    dummy_eval = RajarshiShahuPolicyEngine.evaluate_eligibility(high_student)
+    low_metrics = PersonaCalculatedMetrics(
+        awareness_score=0.2,
+        perceived_benefit_score=0.1,
+        application_probability=0.05,
+        completion_probability=0.6,
+        expected_uptake_probability=0.03,
+        will_attempt_application=False,
+        will_complete_application=False,
+        final_benefit_received=False,
+    )
+    neg_out = PersonaReasoningOutput(
+        persona_id="BOUND-LOW",
+        perceived_awareness=0.2,
+        perceived_benefit=0.1,
+        application_intention="Low",
+        completion_confidence="Low",
+        main_barriers=[],
+        reasoning="Low",
+        recommended_next_action="DROP_OUT",
+        application_intention_adjustment=-0.15,
+    )
+    clamped_low = apply_intention_adjustment(low_metrics, neg_out, dummy_eval)
+    assert clamped_low.application_probability == 0.0
+    assert clamped_low.expected_uptake_probability == 0.0
+    assert clamped_low.completion_probability == 0.6
+
+    # 2. Zero adjustment preserves exact metrics object
+    zero_out = PersonaReasoningOutput(
+        persona_id="ZERO-ADJ",
+        perceived_awareness=0.2,
+        perceived_benefit=0.1,
+        application_intention="Zero",
+        completion_confidence="Low",
+        main_barriers=[],
+        reasoning="Zero",
+        recommended_next_action="DROP_OUT",
+        application_intention_adjustment=0.0,
+    )
+    assert apply_intention_adjustment(low_metrics, zero_out, dummy_eval) is low_metrics
+
+    # 3. Ineligible persona cannot attempt or receive benefit even with +0.15 adjustment
+    inelig = _create_borderline_student("INELIG-ENGINE", is_eligible=False)
+    inelig_res = SimulationEngine(llm_provider=_FixedAdjustmentProvider(0.15)).run_step(inelig)
+    assert inelig_res.is_eligible is False
+    assert inelig_res.application_probability == 0.0
+    assert inelig_res.attempted_application is False
+    assert inelig_res.completed_application is False
+    assert inelig_res.benefit_received is False
+    assert inelig_res.final_simulation_state == "REJECTED"
+
+    print("PASS: test_engine_adjustment_bounds_zero_and_ineligible_safeguards")
+
+
+def test_multistep_cohort_applies_adjustment_without_compounding():
+    """Verifies run_multistep_cohort applies adjustment identically across steps without compounding twice."""
+    s_stub = _create_borderline_student("MS-STUB", initial_awareness=0.15, document_readiness=0.55)
+    s_ai = _create_borderline_student("MS-AI", initial_awareness=0.15, document_readiness=0.55)
+
+    stub_multi = SimulationEngine(llm_provider=StubLLMProvider()).run_multistep_cohort(
+        personas=[s_stub],
+        total_steps=3,
+        seed=42,
+        enable_social_interaction=False,
+    )
+    ai_multi = SimulationEngine(llm_provider=_FixedAdjustmentProvider(0.12)).run_multistep_cohort(
+        personas=[s_ai],
+        total_steps=3,
+        seed=42,
+        enable_social_interaction=False,
+    )
+
+    stub_step_probs = [r.individual_results[0].application_probability for r in stub_multi.step_cohort_results]
+    ai_step_probs = [r.individual_results[0].application_probability for r in ai_multi.step_cohort_results]
+
+    # Every step adds exactly +0.12 to baseline (never +0.24 or +0.36)
+    for base_p, ai_p in zip(stub_step_probs, ai_step_probs):
+        assert ai_p == round(base_p + 0.12, 4)
+
+    assert stub_multi.final_cohort_result.individual_results[0].attempted_application is False
+    assert ai_multi.final_cohort_result.individual_results[0].attempted_application is True
+    assert ai_multi.final_cohort_result.individual_results[0].benefit_received is True
+    assert ai_multi.final_cohort_result.benefit_received_count == 1
+    assert stub_multi.final_cohort_result.benefit_received_count == 0
+
+    print("PASS: test_multistep_cohort_applies_adjustment_without_compounding")
+
+
 if __name__ == "__main__":
     test_structured_persona_reasoning_schema()
     test_deterministic_eligibility_authority()
@@ -336,5 +712,13 @@ if __name__ == "__main__":
     test_gemini_provider_offline_initialization_and_safety()
     test_gemini_provider_mock_response_and_statutory_guardrail()
     test_gemini_provider_network_failure_fallback_to_stub()
+    test_application_intention_adjustment_defaults_clamping_and_sanitization()
+    test_stub_provider_always_returns_zero_adjustment()
+    test_gemini_ineligible_persona_cannot_receive_adjustment()
+    test_gemini_malformed_responses_fallback_safely()
+    test_prompt_includes_recent_memory_and_omits_predetermined_flags()
+    test_engine_adjustment_crosses_attempt_threshold_up_and_down()
+    test_engine_adjustment_bounds_zero_and_ineligible_safeguards()
+    test_multistep_cohort_applies_adjustment_without_compounding()
     print("All AI Persona Agent tests passed successfully!")
 

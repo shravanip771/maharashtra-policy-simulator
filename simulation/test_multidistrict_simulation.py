@@ -15,7 +15,8 @@ from simulation.district_config import (
     list_supported_districts,
     get_district_profile,
     get_district_population_config,
-    DISTRICT_REGISTRY
+    DISTRICT_REGISTRY,
+    STATEWIDE_POPULATION_ALLOCATION_36,
 )
 
 client = TestClient(app)
@@ -128,7 +129,7 @@ def test_api_districts_endpoint_returns_36_districts_with_dhule_first():
 # ==============================================================================
 
 def test_invalid_district_name_rejected_with_422():
-    """Verifies that requesting an unsupported or misspelled district raises HTTP 422."""
+    """Verifies that requesting an unsupported or misspelled district raises HTTP 400."""
     payload = {
         "district": "Atlantis",
         "cohort_size": 5,
@@ -136,8 +137,9 @@ def test_invalid_district_name_rejected_with_422():
         "seed": 42
     }
     resp = client.post("/api/simulate", json=payload)
-    assert resp.status_code == 422
-    assert "District 'Atlantis' is not supported" in resp.text
+    assert resp.status_code == 400
+    assert "Invalid district 'Atlantis'" in resp.text
+    assert "Supported districts:" in resp.text
 
 
 def test_empty_district_name_rejected_with_422():
@@ -153,14 +155,14 @@ def test_empty_district_name_rejected_with_422():
 
 
 def test_case_insensitive_district_name_normalization():
-    """Verifies that district names are matched case-insensitively and normalized."""
+    """Verifies that district names are matched case-insensitively and normalized by the service."""
     req = SimulationRequest(
         district="pune",
         cohort_size=3,
         simulation_steps=1,
         seed=42
     )
-    assert req.district == "Pune"
+    assert req.district == "pune"
 
     resp = SimulationService.execute_simulation(req, persist=False)
     assert resp.metadata.district == "Pune"
@@ -192,12 +194,13 @@ def test_simulation_executes_across_all_divisions(district_name, expected_divisi
         seed=42,
         policy_mode="statutory"
     )
+    prof = get_district_profile(district_name)
+    expected_quota = STATEWIDE_POPULATION_ALLOCATION_36[prof.district_name]
     resp = SimulationService.execute_simulation(req, persist=False)
     assert resp.metadata.district == district_name
-    assert resp.aggregate_metrics.total_personas == 5
-    assert len(resp.personas) == 5
+    assert resp.aggregate_metrics.total_personas == expected_quota
+    assert len(resp.personas) == min(10, expected_quota)
 
-    prof = get_district_profile(district_name)
     assert prof.division == expected_division
 
     # Verify that generated personas belong to the requested district and its constituent talukas
@@ -247,7 +250,7 @@ def test_dhule_backward_compatibility_preserved():
     resp = SimulationService.execute_simulation(req, persist=False)
 
     assert resp.metadata.district == "Dhule"
-    assert "Dhule Educational Census table" in resp.metadata.data_disclaimer
+    assert "Dhule district profile (empirical_observed)" in resp.metadata.data_disclaimer
     dhule_talukas = {"Dhule", "Shirpur", "Sindkhede", "Sakri"}
     for p in resp.personas:
         assert p.district == "Dhule"

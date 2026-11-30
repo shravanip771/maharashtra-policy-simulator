@@ -21,6 +21,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Any, Optional
 import json
+import math
 import os
 import re
 import time
@@ -44,6 +45,22 @@ class PersonaCalculatedMetrics:
     final_benefit_received: bool
 
 
+def _sanitize_intention_adjustment(value: Any) -> float:
+    """
+    Validates and clamps application_intention_adjustment to [-0.15, +0.15].
+    Rejects booleans, non-numeric values, NaN, and infinity by normalizing to 0.0.
+    """
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(num) or math.isinf(num):
+        return 0.0
+    return round(max(-0.15, min(0.15, num)), 4)
+
+
 @dataclass
 class PersonaReasoningOutput:
     """
@@ -58,6 +75,12 @@ class PersonaReasoningOutput:
     main_barriers: List[str]            # Primary perceived administrative or personal hurdles
     reasoning: str                      # Detailed first-person cognitive deliberation / monologue
     recommended_next_action: str        # Action taken (SUBMIT_APPLICATION, ATTEMPT_WITH_RISK_OF_DROPOUT, ABANDON_APPLICATION, DROP_OUT)
+    application_intention_adjustment: float = 0.0  # Bounded behavioural nudge in [-0.15, +0.15]
+
+    def __post_init__(self) -> None:
+        self.application_intention_adjustment = _sanitize_intention_adjustment(
+            self.application_intention_adjustment
+        )
 
     # Backward compatibility accessors for Phase 1 code
     @property
@@ -89,7 +112,8 @@ class PersonaReasoningOutput:
             "completion_confidence": self.completion_confidence,
             "main_barriers": self.main_barriers,
             "reasoning": self.reasoning,
-            "recommended_next_action": self.recommended_next_action
+            "recommended_next_action": self.recommended_next_action,
+            "application_intention_adjustment": self.application_intention_adjustment
         }
 
     def to_json(self, indent: int = 2) -> str:
@@ -98,6 +122,8 @@ class PersonaReasoningOutput:
     @classmethod
     def from_dict(cls, data: Dict[str, Any], fallback_id: str = "UNKNOWN-STU") -> "PersonaReasoningOutput":
         """Parses dictionary into PersonaReasoningOutput with robust fallback defaults."""
+        if not isinstance(data, dict):
+            data = {}
         return cls(
             persona_id=str(data.get("persona_id", fallback_id)),
             perceived_awareness=float(data.get("perceived_awareness", data.get("awareness_score", 0.5))),
@@ -106,8 +132,36 @@ class PersonaReasoningOutput:
             completion_confidence=str(data.get("completion_confidence", data.get("confidence_level", "Moderate"))),
             main_barriers=list(data.get("main_barriers", data.get("perceived_barriers", []))),
             reasoning=str(data.get("reasoning", data.get("inner_monologue", ""))),
-            recommended_next_action=str(data.get("recommended_next_action", data.get("chosen_action", "EVALUATE")))
+            recommended_next_action=str(data.get("recommended_next_action", data.get("chosen_action", "EVALUATE"))),
+            application_intention_adjustment=_sanitize_intention_adjustment(
+                data.get("application_intention_adjustment", 0.0)
+            )
         )
+
+
+_RELEVANT_MEMORY_EVENTS = {
+    "OBSERVE_POLICY",
+    "REASON_OUTCOME",
+    "STATE_TRANSITION",
+    "SENT_PEER_INTERACTION",
+    "RECEIVED_PEER_INTERACTION",
+    "STEP_CYCLE_COMPLETED",
+}
+
+
+def _extract_recent_memory(persona: StudentPersona, limit: int = 5) -> List[Dict[str, Any]]:
+    """Returns up to the last `limit` relevant memory events in concise form."""
+    raw_memory = getattr(persona, "memory", None) or []
+    relevant = [
+        {
+            "step": m.get("step"),
+            "event_type": m.get("event_type"),
+            "details": m.get("details", {}),
+        }
+        for m in raw_memory
+        if isinstance(m, dict) and (not m.get("event_type") or m.get("event_type") in _RELEVANT_MEMORY_EVENTS)
+    ]
+    return relevant[-limit:]
 
 
 def build_persona_reasoning_prompt(
@@ -123,14 +177,20 @@ def build_persona_reasoning_prompt(
         "You are an AI Persona Reasoning Simulator representing college students navigating Maharashtra "
         "government higher education scholarship schemes (specifically MahaDBT).\n\n"
         "STRICT SAFETY & FACTUALITY CONSTRAINTS:\n"
-        "1. Statutory eligibility and fee relief amounts are deterministically calculated by the rule engine.\n"
+        "1. Statutory eligibility and fee relief amounts are deterministically calculated by the rule engine (read-only context).\n"
         "   - DO NOT override or contradict the deterministic statutory eligibility status.\n"
         "   - DO NOT invent official scheme rules, income caps, or government policy clauses.\n"
-        "2. Your task is strictly to simulate the individual student's qualitative perspective, cognitive reaction, "
-        "   bureaucratic friction, and emotional voice given their socio-economic context.\n"
-        "3. Behavioural outputs are simulated estimates, not real-world factual claims about specific citizens.\n"
-        "4. You MUST respond with ONLY a valid JSON object matching the requested schema. Do not add markdown commentary outside the JSON."
+        "2. Reason about the student's application intention based on their socio-economic circumstances, "
+        "   bureaucratic/personal barriers, personality, and recent memory events.\n"
+        "3. Provide `application_intention_adjustment` as a bounded behavioural influence between -0.15 and +0.15 "
+        "   reflecting how strongly the student's qualitative motivation or friction nudges their baseline application probability. "
+        "   This is strictly a behavioural influence, NOT a change to statutory eligibility or government policy. "
+        "   If the student is statutorily ineligible, `application_intention_adjustment` MUST be 0.0.\n"
+        "4. Behavioural outputs are simulated estimates, not real-world factual claims about specific citizens.\n"
+        "5. You MUST respond with ONLY a valid JSON object matching the requested schema. Do not add markdown commentary outside the JSON."
     )
+
+    recent_memory = _extract_recent_memory(persona, limit=5)
 
     user_payload = {
         "persona_profile": {
@@ -169,15 +229,15 @@ def build_persona_reasoning_prompt(
             "awareness_score": metrics.awareness_score,
             "perceived_benefit_score": metrics.perceived_benefit_score,
             "application_probability": metrics.application_probability,
-            "completion_probability": metrics.completion_probability,
-            "will_attempt_application": metrics.will_attempt_application,
-            "will_complete_application": metrics.will_complete_application
+            "completion_probability": metrics.completion_probability
         },
+        "recent_memory": recent_memory,
         "required_json_schema": {
             "persona_id": persona.persona_id,
             "perceived_awareness": "float (0.0 to 1.0)",
             "perceived_benefit": "float (0.0 to 1.0)",
             "application_intention": "string (clear sentence stating if and how student will proceed)",
+            "application_intention_adjustment": "float (-0.15 to +0.15; bounded behavioural influence on application intention, 0.0 if ineligible)",
             "completion_confidence": "string (High, Moderate, or Low)",
             "main_barriers": ["list of specific administrative/personal hurdles"],
             "reasoning": "string (first-person internal monologue in student's voice)",
@@ -393,7 +453,8 @@ class StubLLMProvider(BaseLLMProvider):
             completion_confidence=confidence,
             main_barriers=barriers,
             reasoning=reasoning,
-            recommended_next_action=action
+            recommended_next_action=action,
+            application_intention_adjustment=0.0
         )
 
     def generate_peer_interaction(
@@ -719,13 +780,17 @@ class GeminiLLMProvider(BaseLLMProvider):
 
                     raw_text = content_parts[0]["text"]
                     parsed_dict = ConfigurableLLMProvider._extract_json(raw_text)
+                    if not isinstance(parsed_dict, dict):
+                        raise ValueError("Gemini JSON response must be an object.")
 
                     # Validate structured response schema
                     output = PersonaReasoningOutput.from_dict(parsed_dict, fallback_id=persona.persona_id)
 
                     # Statutory guardrail: Never allow LLM to override deterministic statutory ineligibility
-                    if not policy_eval.is_eligible and output.recommended_next_action == "SUBMIT_APPLICATION":
-                        output.recommended_next_action = "ABANDON_APPLICATION"
+                    if not policy_eval.is_eligible:
+                        if output.recommended_next_action == "SUBMIT_APPLICATION":
+                            output.recommended_next_action = "ABANDON_APPLICATION"
+                        output.application_intention_adjustment = 0.0
 
                     return output
 
@@ -867,9 +932,12 @@ class PersonaAgent:
 
         # 2. Perceived Benefit Score (0.0 to 1.0)
         if policy_eval.is_eligible and policy_eval.estimated_fee_relief_inr > 0:
-            relief_ratio = min(1.0, policy_eval.estimated_fee_relief_inr / max(1.0, p.family_income * 0.3))
-            friction_penalty = (1.0 - p.personality.patience) * 0.2 + p.personality.risk_aversion * 0.1
-            perceived_benefit = min(1.0, max(0.1, (relief_ratio * 0.7 + p.financial_urgency * 0.3) - friction_penalty))
+            # Perceived utility reflects tuition savings ratio and household budget relief
+            tuition_relief_ratio = min(1.0, policy_eval.estimated_fee_relief_inr / max(1000.0, p.annual_tuition_fee))
+            budget_relief_ratio = min(1.0, policy_eval.estimated_fee_relief_inr / max(1000.0, p.family_income * 0.20))
+            relief_ratio = tuition_relief_ratio * 0.50 + budget_relief_ratio * 0.50
+            friction_penalty = (1.0 - p.personality.patience) * 0.15 + p.personality.risk_aversion * 0.10
+            perceived_benefit = min(1.0, max(0.1, (relief_ratio * 0.60 + p.financial_urgency * 0.40) - friction_penalty))
         else:
             perceived_benefit = 0.0
 

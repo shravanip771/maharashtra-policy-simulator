@@ -70,13 +70,19 @@ export default function DistrictMap({
 
   const getDistrictMeta = (cityName, cityId) => {
     if (!apiDistricts || apiDistricts.length === 0) return null;
-    const nameLower = (cityName || '').toLowerCase();
-    const idLower = (cityId || '').toLowerCase();
-    return apiDistricts.find(
-      (d) => d.district_name.toLowerCase() === nameLower ||
-             d.district_id.toLowerCase() === idLower ||
-             (nameLower === 'mumbai' && (d.district_id === 'MUMBAI_CITY' || d.district_id === 'MUMBAI_SUBURBAN'))
-    );
+    const nameLower = String(cityName ?? '').toLowerCase().trim();
+    const idLower = String(cityId ?? '').toLowerCase().trim();
+    return apiDistricts.find((d) => {
+      const metaName = String(d?.district_name ?? '').toLowerCase().trim();
+      const metaRawId = d?.district_id ?? d?.district_code ?? '';
+      const metaIdLower = String(metaRawId).toLowerCase().trim();
+      const metaIdUpper = String(metaRawId).toUpperCase().trim();
+      return (
+        metaName === nameLower ||
+        (metaIdLower !== '' && metaIdLower === idLower) ||
+        (nameLower === 'mumbai' && (metaIdUpper === 'MUMBAI_CITY' || metaIdUpper === 'MUMBAI_SUBURBAN'))
+      );
+    });
   };
 
   if (!mapGeo) {

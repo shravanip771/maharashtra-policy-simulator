@@ -264,6 +264,29 @@ class FeaturedPersonaDTO(PersonaOutput):
     pass
 
 
+class RiskReportNarrativeDTO(BaseModel):
+    """Explanatory narrative for the Pre-Launch Risk Report (deterministic stub or bounded Gemini)."""
+    provider: str
+    is_ai_generated: bool = False
+    epistemic_label: str
+    key_interpretation: str
+    major_risks: List[str] = Field(default_factory=list)
+    possible_government_actions: List[str] = Field(default_factory=list)
+
+
+class RiskReportDTO(BaseModel):
+    """Structured Pre-Launch Risk Report grounded in complete cohort simulation outputs."""
+    methodology: Dict[str, Any]
+    summary: Dict[str, Any]
+    funnel: List[Dict[str, Any]]
+    barriers: Dict[str, Any]
+    district_analysis: List[Dict[str, Any]]
+    demographic_analysis: Dict[str, Any]
+    recommendations: List[Dict[str, Any]]
+    limitations: List[str]
+    narrative: Optional[RiskReportNarrativeDTO] = None
+
+
 class SimulationResponse(BaseModel):
     """Complete response payload delivered to the frontend dashboard."""
     metadata: SimulationMetadata
@@ -282,6 +305,10 @@ class SimulationResponse(BaseModel):
     featured_personas: Optional[List[FeaturedPersonaDTO]] = Field(
         default=None,
         description="Featured personas with interaction histories (alias for personas)"
+    )
+    risk_report: Optional[RiskReportDTO] = Field(
+        default=None,
+        description="Deterministic Pre-Launch Risk Report computed across the full cohort"
     )
 
 
@@ -368,3 +395,54 @@ class StatewideSimulationResponse(BaseModel):
         default_factory=list,
         description="Interaction records involving the featured personas"
     )
+    risk_report: Optional[RiskReportDTO] = Field(
+        default=None,
+        description="Deterministic Pre-Launch Risk Report across all 1,000 personas and 36 districts"
+    )
+
+
+class RiskReportPDFRequest(BaseModel):
+    """Request payload for statistical-only PDF report generation."""
+    risk_report: RiskReportDTO
+    is_statewide: bool = Field(
+        default=False,
+        description="True when the Risk Report represents the 36-district statewide cohort"
+    )
+    district_name: Optional[str] = Field(
+        default=None,
+        description="District name when is_statewide is False"
+    )
+    scheme_name: Optional[str] = Field(
+        default=None,
+        description="Policy scheme name for report metadata"
+    )
+    seed: Optional[int] = Field(
+        default=None,
+        description="Random seed used in the simulation"
+    )
+    simulation_steps: Optional[int] = Field(
+        default=None,
+        description="Number of simulation steps executed"
+    )
+
+    @model_validator(mode="after")
+    def validate_report_bounds_and_sections(self) -> "RiskReportPDFRequest":
+        rr = self.risk_report
+        if len(rr.district_analysis) > 36:
+            raise ValueError("district_analysis cannot exceed 36 Maharashtra districts.")
+        if len(rr.funnel) > 20:
+            raise ValueError("funnel cannot exceed 20 stages.")
+        if len(rr.recommendations) > 25:
+            raise ValueError("recommendations cannot exceed 25 entries.")
+        if len(rr.limitations) > 30:
+            raise ValueError("limitations cannot exceed 30 entries.")
+
+        if not rr.summary or "total_personas" not in rr.summary or "eligible_count" not in rr.summary:
+            raise ValueError("risk_report.summary must contain required summary metrics (total_personas, eligible_count).")
+        if not rr.methodology:
+            raise ValueError("risk_report.methodology cannot be empty.")
+        if not rr.barriers:
+            raise ValueError("risk_report.barriers cannot be empty.")
+        if not rr.demographic_analysis:
+            raise ValueError("risk_report.demographic_analysis cannot be empty.")
+        return self

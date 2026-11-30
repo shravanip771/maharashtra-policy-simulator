@@ -3,17 +3,20 @@ Simulation Service Layer: Orchestrates the execution of multi-step cohort simula
 and packages the results into the frontend Data Contract.
 """
 
+import json
 import os
+import urllib.request
 import uuid
 from typing import Dict, List, Any, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from data.dhule_adapter import DhuleEducationDatasetAdapter
 from simulation.persona_generator import SyntheticPersonaGenerator
-from simulation.agent import StubLLMProvider, GeminiLLMProvider
+from simulation.agent import BaseLLMProvider, StubLLMProvider, GeminiLLMProvider, ConfigurableLLMProvider
 from simulation.engine import SimulationEngine, MultiStepSimulationResult, SimulationStepOutput
 from simulation.policy_rules import RajarshiShahuPolicyEngine
 from simulation.persona import StudentPersona
+from simulation.risk_report import build_risk_report_from_multistep
 
 from backend.models import (
     SimulationRequest,
@@ -31,8 +34,181 @@ from backend.models import (
     DistrictSimulationResultDTO,
     StatewideSimulationSummaryDTO,
     StatewideSimulationMetadataDTO,
-    StatewideSimulationResponse
+    StatewideSimulationResponse,
+    RiskReportNarrativeDTO,
+    RiskReportDTO
 )
+
+
+MAX_GEMINI_COHORT_SIZE = 100
+STUB_PROVIDER_LABEL = "Deterministic Rule-Grounded Stub (Offline)"
+
+
+def resolve_llm_provider(
+    *,
+    is_statewide: bool = False,
+    cohort_size: Optional[int] = None,
+    requested_model: Optional[str] = None,
+) -> Tuple[BaseLLMProvider, str]:
+    """
+    Centralized LLM provider selection enforcing strict activation policy:
+    1. Statewide simulations ALWAYS use StubLLMProvider.
+    2. USE_GEMINI environment variable must equal "1".
+    3. GEMINI_API_KEY must be present and non-empty after stripping whitespace.
+    4. Cohort size must not exceed MAX_GEMINI_COHORT_SIZE (100).
+    5. Any Gemini initialization error safely falls back to StubLLMProvider.
+    """
+    if is_statewide:
+        return StubLLMProvider(), STUB_PROVIDER_LABEL
+
+    use_gemini_env = (os.getenv("USE_GEMINI") or "").strip()
+    if use_gemini_env != "1":
+        return StubLLMProvider(), STUB_PROVIDER_LABEL
+
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not gemini_key:
+        return StubLLMProvider(), STUB_PROVIDER_LABEL
+
+    if cohort_size is None or cohort_size > MAX_GEMINI_COHORT_SIZE:
+        return StubLLMProvider(), STUB_PROVIDER_LABEL
+
+    model_name = (requested_model or os.getenv("GEMINI_MODEL") or GeminiLLMProvider.DEFAULT_MODEL).strip()
+    try:
+        provider = GeminiLLMProvider(
+            api_key=gemini_key,
+            model_name=model_name,
+            fallback_to_stub=True,
+        )
+        return provider, f"Google Gemini API ({provider.model_name})"
+    except Exception:
+        return StubLLMProvider(), STUB_PROVIDER_LABEL
+
+
+def _build_deterministic_risk_narrative(risk_report: Dict[str, Any]) -> RiskReportNarrativeDTO:
+    """Constructs a deterministic narrative strictly from Python-calculated risk-report fields."""
+    summary = risk_report.get("summary", {})
+    elig = summary.get("eligible_count", 0)
+    benef = summary.get("eligible_beneficiaries_count", 0)
+    non_benef = summary.get("eligible_non_beneficiaries_count", 0)
+    gap_pct = summary.get("uptake_gap_percentage", 0.0)
+
+    recs = risk_report.get("recommendations", [])
+    major_risks = [
+        f"{r['barrier']}: {r['affected_eligible_non_beneficiaries']} eligible non-beneficiaries "
+        f"({r['percentage_of_eligible_non_beneficiaries']}%)"
+        for r in recs[:4]
+    ]
+    if not major_risks:
+        major_risks = ["No eligible non-beneficiaries observed in this simulated cohort."]
+
+    actions = [
+        f"{r['title']}: {r['suggested_intervention']}"
+        for r in recs[:4]
+    ]
+    if not actions:
+        actions = ["Maintain baseline outreach and periodic monitoring of simulated uptake."]
+
+    key_interp = (
+        f"In this synthetic simulation, {benef} of {elig} statutorily eligible personas received benefits, "
+        f"leaving {non_benef} eligible non-beneficiaries ({gap_pct}% simulated uptake gap)."
+    )
+
+    return RiskReportNarrativeDTO(
+        provider=STUB_PROVIDER_LABEL,
+        is_ai_generated=False,
+        epistemic_label=(
+            "Deterministic summary of synthetic simulation results — simulated patterns only, "
+            "not actual student feedback or verified real-world outcomes."
+        ),
+        key_interpretation=key_interp,
+        major_risks=major_risks,
+        possible_government_actions=actions,
+    )
+
+
+def generate_risk_report_narrative(
+    risk_report: Dict[str, Any],
+    provider: BaseLLMProvider,
+) -> RiskReportNarrativeDTO:
+    """
+    Optionally generates a concise Gemini explanation grounded strictly in Python-calculated
+    risk-report metrics. Never modifies deterministic report fields and falls back safely
+    to the deterministic narrative on any failure or malformed response.
+    """
+    if not (isinstance(GeminiLLMProvider, type) and isinstance(provider, GeminiLLMProvider)) or not getattr(provider, "_api_key", ""):
+        return _build_deterministic_risk_narrative(risk_report)
+
+    fixed_context = {
+        "summary": risk_report.get("summary", {}),
+        "funnel": risk_report.get("funnel", []),
+        "primary_bottlenecks": risk_report.get("barriers", {}).get("primary_bottlenecks", {}),
+        "top_districts_by_gap": risk_report.get("district_analysis", [])[:5],
+        "recommendations": risk_report.get("recommendations", []),
+    }
+
+    system_prompt = (
+        "You are a policy analyst summarizing a synthetic scholarship simulation Pre-Launch Risk Report.\n"
+        "STRICT RULES:\n"
+        "1. Rely ONLY on the provided Python-calculated figures and classifications.\n"
+        "2. Do NOT invent new statistics, numbers, student quotations, real-world surveys, or policy facts.\n"
+        "3. Explicitly state that these are simulated results, not actual student feedback or verified real-world outcomes.\n"
+        "4. Return ONLY valid JSON with keys: "
+        "`key_interpretation` (string), `major_risks` (list of 1-4 concise strings), "
+        "`possible_government_actions` (list of 1-4 concise strings)."
+    )
+
+    endpoint = f"{provider.api_base_url}/{provider.model_name}:generateContent"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": provider._api_key,
+    }
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": json.dumps(fixed_context, indent=2)}]}],
+        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+    }
+
+    try:
+        req_data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=req_data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=provider.timeout_seconds) as resp:
+            res_json = json.loads(resp.read().decode("utf-8"))
+
+        candidates = res_json.get("candidates", [])
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        raw_text = parts[0].get("text", "") if parts else ""
+        parsed = ConfigurableLLMProvider._extract_json(raw_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("Narrative JSON must be an object.")
+
+        key_interp = parsed.get("key_interpretation")
+        major_risks = parsed.get("major_risks")
+        gov_actions = parsed.get("possible_government_actions")
+
+        if not isinstance(key_interp, str) or not key_interp.strip():
+            raise ValueError("Missing key_interpretation string.")
+        if not isinstance(major_risks, list) or not all(isinstance(x, str) and x.strip() for x in major_risks) or not major_risks:
+            raise ValueError("Invalid major_risks list.")
+        if not isinstance(gov_actions, list) or not all(isinstance(x, str) and x.strip() for x in gov_actions) or not gov_actions:
+            raise ValueError("Invalid possible_government_actions list.")
+
+        clean_interp = key_interp.strip()[:600]
+        if "simulat" not in clean_interp.lower():
+            clean_interp = f"[Simulated results] {clean_interp}"[:600]
+
+        return RiskReportNarrativeDTO(
+            provider=f"Google Gemini API ({provider.model_name})",
+            is_ai_generated=True,
+            epistemic_label=(
+                "AI interpretation of synthetic simulation results — simulated patterns only, "
+                "not actual student feedback or verified real-world outcomes."
+            ),
+            key_interpretation=clean_interp,
+            major_risks=[x.strip()[:300] for x in major_risks[:4]],
+            possible_government_actions=[x.strip()[:300] for x in gov_actions[:4]],
+        )
+    except Exception:
+        return _build_deterministic_risk_narrative(risk_report)
 
 
 class SimulationService:
@@ -64,19 +240,7 @@ class SimulationService:
         session: Optional[Session] = None,
         persist: bool = False
     ) -> SimulationResponse:
-        # 1. Resolve LLM Provider safely (offline stub by default)
-        use_gemini = req.use_gemini or (os.getenv("USE_GEMINI", "0").strip() == "1")
-        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-
-        if use_gemini and gemini_key:
-            model_name = req.gemini_model or os.getenv("GEMINI_MODEL", GeminiLLMProvider.DEFAULT_MODEL)
-            provider = GeminiLLMProvider(model_name=model_name, fallback_to_stub=True)
-            provider_label = f"Google Gemini API ({model_name})"
-        else:
-            provider = StubLLMProvider()
-            provider_label = "Deterministic Rule-Grounded Stub (Offline)"
-
-        # 2. Generate grounded synthetic cohort
+        # 1. Generate grounded synthetic cohort
         from simulation.district_config import (
             get_district_profile,
             list_supported_districts,
@@ -107,6 +271,13 @@ class SimulationService:
         else:
             generator = SyntheticPersonaGenerator.for_district(target_district_name, seed=req.seed)
             cohort = generator.generate_cohort(count=cohort_size, id_prefix=id_prefix, seed=req.seed)
+
+        # 2. Resolve LLM provider once per simulation request (strict env & cohort-size policy)
+        provider, provider_label = resolve_llm_provider(
+            is_statewide=False,
+            cohort_size=len(cohort),
+            requested_model=getattr(req, "gemini_model", None),
+        )
 
         # 3. Handle Persistence Preparation if requested
         run_id: Optional[str] = None
@@ -395,6 +566,15 @@ class SimulationService:
                 )
             )
 
+        # 11. Build Deterministic Pre-Launch Risk Report across FULL cohort (never just 10 featured)
+        risk_report_dict = build_risk_report_from_multistep(
+            personas=cohort,
+            multi_step_result=raw_result,
+            policy_config=counterfactual_config,
+        )
+        risk_narrative = generate_risk_report_narrative(risk_report_dict, provider)
+        risk_report_dto = RiskReportDTO(**risk_report_dict, narrative=risk_narrative)
+
         return SimulationResponse(
             metadata=metadata,
             provenance_breakdown=provenance,
@@ -403,7 +583,8 @@ class SimulationService:
             network_topology=network,
             personas=personas_out,
             interactions=featured_interactions_all,
-            featured_personas=personas_out
+            featured_personas=personas_out,
+            risk_report=risk_report_dto,
         )
 
     @classmethod
@@ -484,14 +665,12 @@ class SimulationService:
         import random
         from simulation.district_config import STATEWIDE_POPULATION_ALLOCATION_36
 
-        # 1. Setup LLM provider
-        if req.use_gemini:
-            model_name = req.gemini_model or "gemini-3.1-flash-lite"
-            provider = GeminiLLMProvider(model_name=model_name, fallback_to_stub=True)
-            provider_label = f"Google Gemini API ({model_name})"
-        else:
-            provider = StubLLMProvider()
-            provider_label = "Deterministic Rule-Grounded Stub (Offline)"
+        # 1. Statewide simulations ALWAYS use offline StubLLMProvider
+        provider, provider_label = resolve_llm_provider(
+            is_statewide=True,
+            cohort_size=sum(STATEWIDE_POPULATION_ALLOCATION_36.values()),
+            requested_model=getattr(req, "gemini_model", None),
+        )
 
         # 2. Generate complete statewide cohort across 36 districts (N=1,000)
         cohort = SyntheticPersonaGenerator.generate_weighted_state_population(
@@ -710,10 +889,19 @@ class SimulationService:
             )
         )
 
+        # 10. Build Deterministic Pre-Launch Risk Report across ALL 1,000 personas & 36 districts
+        risk_report_dict = build_risk_report_from_multistep(
+            personas=cohort,
+            multi_step_result=raw_result,
+        )
+        risk_narrative = generate_risk_report_narrative(risk_report_dict, provider)
+        risk_report_dto = RiskReportDTO(**risk_report_dict, narrative=risk_narrative)
+
         return StatewideSimulationResponse(
             simulation_summary=summary_dto,
             district_results=district_results,
             featured_personas=featured_dtos,
             simulation_metadata=metadata_dto,
-            interactions=featured_interactions_all
+            interactions=featured_interactions_all,
+            risk_report=risk_report_dto,
         )

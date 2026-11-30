@@ -8,18 +8,19 @@ from typing import Dict, Any, List
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.models import (
+    RiskReportPDFRequest,
     SimulationRequest,
     SimulationResponse,
     StatewideCohortResponse,
     StatewideSimulationRequest,
     StatewideSimulationResponse
 )
+from backend.report_pdf import generate_risk_report_pdf
 from backend.service import SimulationService
-from backend.auth.router import auth_router
 from simulation.policy_rules import RajarshiShahuPolicyEngine
 from simulation.district_config import list_supported_districts
 
@@ -38,9 +39,6 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={"detail": msg, "errors": jsonable_encoder(errors)}
     )
-
-# Mount authentication router under /api/auth
-app.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])
 
 # Enable CORS for local React/Vite development
 app.add_middleware(
@@ -180,6 +178,40 @@ def run_statewide_simulation(request: StatewideSimulationRequest) -> StatewideSi
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Statewide simulation execution failed: {str(e)}"
+        )
+
+
+@app.post("/api/report/pdf", status_code=status.HTTP_200_OK)
+def export_risk_report_pdf(request: RiskReportPDFRequest) -> Response:
+    """
+    Generates a statistical-only Pre-Launch Risk Report PDF from completed
+    simulation results. Excludes all individual personas and conversations.
+    """
+    try:
+        pdf_bytes, filename = generate_risk_report_pdf(
+            request.risk_report,
+            is_statewide=request.is_statewide,
+            district_name=request.district_name,
+            scheme_name=request.scheme_name,
+            seed=request.seed,
+            simulation_steps=request.simulation_steps,
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(ve)
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"PDF report generation failed: {str(e)}"
         )
 
 
