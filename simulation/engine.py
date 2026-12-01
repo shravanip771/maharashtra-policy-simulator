@@ -5,7 +5,48 @@ import math
 
 from simulation.persona import StudentPersona, SimulationState
 from simulation.policy_rules import RajarshiShahuPolicyEngine, PolicyEvaluationResult, DTEPolicyConfig
-from simulation.agent import PersonaAgent, PersonaCalculatedMetrics, PersonaReasoningOutput, BaseLLMProvider
+from simulation.agent import (
+    PersonaAgent,
+    PersonaCalculatedMetrics,
+    PersonaReasoningOutput,
+    BaseLLMProvider,
+    _sanitize_intention_adjustment,
+)
+
+
+def apply_intention_adjustment(
+    metrics: PersonaCalculatedMetrics,
+    reasoning: PersonaReasoningOutput,
+    policy_eval: PolicyEvaluationResult,
+) -> PersonaCalculatedMetrics:
+    """
+    Applies a bounded AI reasoning adjustment ([-0.15, +0.15]) to application_probability
+    and recalculates dependent threshold flags using existing project rules.
+    Does nothing for ineligible personas or when adjustment is zero.
+    """
+    if not policy_eval.is_eligible:
+        return metrics
+
+    adj = _sanitize_intention_adjustment(getattr(reasoning, "application_intention_adjustment", 0.0))
+    if adj == 0.0:
+        return metrics
+
+    adjusted_app_prob = round(min(0.98, max(0.0, metrics.application_probability + adj)), 4)
+    expected_uptake = round(adjusted_app_prob * metrics.completion_probability, 4)
+    will_attempt = adjusted_app_prob >= 0.45
+    will_complete = will_attempt and (metrics.completion_probability >= 0.50)
+    final_benefit = policy_eval.is_eligible and will_complete
+
+    return PersonaCalculatedMetrics(
+        awareness_score=metrics.awareness_score,
+        perceived_benefit_score=metrics.perceived_benefit_score,
+        application_probability=adjusted_app_prob,
+        completion_probability=metrics.completion_probability,
+        expected_uptake_probability=expected_uptake,
+        will_attempt_application=will_attempt,
+        will_complete_application=will_complete,
+        final_benefit_received=final_benefit,
+    )
 
 @dataclass
 class SimulationStepOutput:
@@ -381,6 +422,7 @@ class SimulationEngine:
 
         # 2. REASON: Cognitive processing & qualitative deliberation via PersonaAgent
         reasoning: PersonaReasoningOutput = agent.reason(policy_eval, metrics)
+        metrics = apply_intention_adjustment(metrics, reasoning, policy_eval)
 
         persona.record_memory(
             step=step_index,
@@ -733,6 +775,7 @@ class SimulationEngine:
                 policy_eval = policy_evals[p.persona_id]
                 updated_metrics = agent.compute_baseline_metrics(policy_eval)
                 reasoning = agent.reason(policy_eval, updated_metrics)
+                updated_metrics = apply_intention_adjustment(updated_metrics, reasoning, policy_eval)
 
                 # Connect administrative application lifecycle if database session and policy context exist
                 if session is not None and policy_id is not None and policy_config_id is not None:
@@ -1122,18 +1165,26 @@ class SimulationEngine:
 
         if policy_mode == "statutory":
             rate_desc = "Statutory DTE Rules (2024.1-provisional; female/orphan 100% waiver, tiered male rates)"
+            male_prov_note = "PROVISIONAL ASSUMPTION: 50% examination fee relief for male candidates is provisional and awaiting verified primary GR confirmation."
+            assumptions = [
+                f"Statutory rules based on official Rajarshi Shahu EBC criteria (Income <= 8L, CAP admission, attendance >= 50% for continuing students, first-year exempt).",
+                rate_desc,
+                male_prov_note,
+                f"Demographic fields grounded in Dhule 2010-11 education data; behavioral traits dynamically updated via peer diffusion."
+            ]
         elif policy_mode == "counterfactual":
             rate_desc = f"Counterfactual Policy Scenario ({policy_version})"
+            assumptions = [
+                f"Statutory rules based on official Rajarshi Shahu EBC criteria (Income <= 8L, CAP admission, attendance >= 50% for continuing students, first-year exempt).",
+                rate_desc,
+                f"Demographic fields grounded in Dhule 2010-11 education data; behavioral traits dynamically updated via peer diffusion."
+            ]
         elif policy_mode == "override":
             rate_desc = f"Explicit override reimbursement rate: {assumed_reimbursement_rate * 100:.0f}%."
+            assumptions = []
         else:
             rate_desc = f"Legacy PoC Baseline (assumed uniform rate: {assumed_reimbursement_rate * 100:.0f}%)."
-
-        assumptions = [
-            f"Statutory rules based on official Rajarshi Shahu EBC criteria (Income <= 8L, CAP admission, attendance >= 50% for continuing students, first-year exempt).",
-            rate_desc,
-            f"Demographic fields grounded in Dhule 2010-11 education data; behavioral traits dynamically updated via peer diffusion."
-        ]
+            assumptions = []
 
         return CohortSimulationResult(
             cohort_name=cohort_name,

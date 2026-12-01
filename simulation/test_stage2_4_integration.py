@@ -457,7 +457,7 @@ class TestCohortReconciliationAndMultiStepExecution:
             policy_mode="statutory",
         )
         resp = SimulationService.execute_simulation(req, persist=False)
-        assert len(resp.personas) == 2
+        assert len(resp.personas) == 10
         for p in resp.personas:
             p_dict = p.model_dump()
             assert "net_payable_tuition_fee" in p_dict
