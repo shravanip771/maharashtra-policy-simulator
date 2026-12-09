@@ -15,7 +15,6 @@ Design & Transparency Principles:
    by the policy engine and agent simulation components.
 """
 
-import hashlib
 import random
 from typing import Dict, List, Any, Optional, Tuple, TypeVar
 
@@ -277,24 +276,12 @@ class SyntheticPersonaGenerator:
         prof_prob = self.config.professional_probability_by_level.get(course_level, 0.5)
         is_professional_course = (local_rng.random() < prof_prob)
 
-        # 2. CALCULATE DERIVED ATTRIBUTES
-        p_id = persona_id or f"SYNTH-STU-{local_rng.randint(10000, 99999)}"
-
-        # Sample taluka if configured, otherwise default to district.
-        # Uses an isolated deterministic sub-RNG seeded by (district, p_id)
-        # to ensure taluka sampling never perturbs the core attribute RNG sequence.
+        # Sample taluka if configured, otherwise default to district
         taluka = None
-        taluka_dist = getattr(self.config, "taluka_distribution", None)
-        taluka_list = getattr(self.config, "talukas", None)
-        if taluka_dist or taluka_list:
-            t_seed = int(hashlib.sha256(f"{district}:{p_id}".encode("utf-8")).hexdigest()[:8], 16)
-            t_rng = random.Random(t_seed)
-            if taluka_dist:
-                t_keys = list(taluka_dist.keys())
-                t_weights = list(taluka_dist.values())
-                taluka = t_rng.choices(t_keys, weights=t_weights, k=1)[0]
-            elif taluka_list:
-                taluka = t_rng.choice(taluka_list)
+        if getattr(self.config, "taluka_distribution", None):
+            taluka = choose_cat(self.config.taluka_distribution)
+        elif getattr(self.config, "talukas", None):
+            taluka = local_rng.choice(self.config.talukas)
         else:
             taluka = district
 
@@ -310,6 +297,9 @@ class SyntheticPersonaGenerator:
             course_level=course_level,
             taluka=taluka
         )
+
+        # 2. CALCULATE DERIVED ATTRIBUTES
+        p_id = persona_id or f"SYNTH-STU-{local_rng.randint(10000, 99999)}"
         
         # Name generation based on gender pool
         first_names = self.config.first_names_by_gender.get(
@@ -590,64 +580,5 @@ class SyntheticPersonaGenerator:
         from simulation.district_config import STATEWIDE_POPULATION_ALLOCATION_36
         quotas = district_quotas or STATEWIDE_POPULATION_ALLOCATION_36
         return cls.generate_multidistrict_population(district_quotas=quotas, seed=seed)
-
-    @classmethod
-    def generate_statewide_cohort(
-        cls,
-        count_per_district: int = 5,
-        seed: Optional[int] = 42,
-        id_prefix_template: str = "{district_code}-STU"
-    ) -> List[StudentPersona]:
-        """
-        Generates a deterministic statewide synthetic cohort containing personas from
-        all 36 districts in DISTRICT_REGISTRY.
-
-        Args:
-            count_per_district: Number of synthetic personas to generate per district (default: 5).
-                                Total cohort size = 36 * count_per_district (e.g. 180).
-            seed: Base random seed for reproducible generation.
-            id_prefix_template: Format template for persona IDs, accepting {district_code} or {district_name}.
-
-        Returns:
-            List[StudentPersona] containing exactly (36 * count_per_district) personas,
-            ordered deterministically by district.
-        """
-        from simulation.district_config import DISTRICT_REGISTRY
-
-        if count_per_district < 1:
-            raise ValueError(f"count_per_district must be at least 1, got {count_per_district}")
-
-        # Deterministic ordering across all 36 registered districts
-        sorted_profiles = sorted(DISTRICT_REGISTRY.values(), key=lambda p: p.district_id)
-
-        statewide_cohort: List[StudentPersona] = []
-
-        for profile in sorted_profiles:
-            d_name = profile.district_name
-            d_id = profile.district_id
-
-            # Derive isolated deterministic district seed to prevent cross-district RNG interference
-            if seed is not None:
-                d_hash = int(hashlib.sha256(f"{seed}:{d_id}".encode("utf-8")).hexdigest()[:8], 16)
-                d_seed = d_hash & 0x7FFFFFFF
-            else:
-                d_seed = None
-
-            generator = cls.for_district(d_name, seed=d_seed)
-            d_code = d_id.upper().replace(" ", "_")
-            prefix = id_prefix_template.format(
-                district_code=d_code,
-                district_name=d_name.replace(" ", "")
-            )
-
-            district_cohort = generator.generate_cohort(
-                count=count_per_district,
-                id_prefix=prefix,
-                start_index=1,
-                seed=d_seed
-            )
-            statewide_cohort.extend(district_cohort)
-
-        return statewide_cohort
 
 

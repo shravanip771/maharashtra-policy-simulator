@@ -5,6 +5,7 @@ import KPICards from './components/KPICards.jsx';
 import PersonaTable from './components/PersonaTable.jsx';
 import PersonaDetail from './components/PersonaDetail.jsx';
 import SocialNetwork from './components/SocialNetwork.jsx';
+import RiskReport from './components/RiskReport.jsx';
 
 class ErrorBoundary extends Component {
   constructor(props) {
@@ -57,11 +58,12 @@ const STATEWIDE_SCOPE = {
 };
 
 const normalizeDistrictName = (cityName) => {
-  if (!cityName) return '';
-  const lower = cityName.toLowerCase().trim();
+  if (cityName == null || cityName === '') return '';
+  const text = String(cityName);
+  const lower = text.toLowerCase().trim();
   if (lower === 'mumbai') return 'Mumbai City';
   if (lower === 'ahmednagar') return 'Ahilyanagar';
-  return cityName;
+  return text;
 };
 
 function MainDashboard() {
@@ -96,6 +98,8 @@ function MainDashboard() {
   const [simulationData, setSimulationData] = useState(null);
   const [statewideSimulationData, setStatewideSimulationData] = useState(null);
   const [selectedPersona, setSelectedPersona] = useState(null);
+  const [showPersonas, setShowPersonas] = useState(false);
+  const [showInteractions, setShowInteractions] = useState(false);
 
   const isStatewideTarget = !selectedDistrict || selectedDistrict.id === 'statewide' || district.toUpperCase() === 'STATEWIDE';
   const isStatewideLoaded = Boolean(simulationData?.is_statewide);
@@ -104,11 +108,17 @@ function MainDashboard() {
   const canReturnToStatewide = Boolean(isViewingIndividualDistrictSimulation && statewideSimulationData);
 
   const activeDistrictMeta = !isStatewideTarget
-    ? districtsList.find((d) =>
-        d.district_name.toLowerCase() === (selectedDistrict.name || '').toLowerCase() ||
-        d.district_id.toLowerCase() === (selectedDistrict.id || '').toLowerCase() ||
-        (normalizeDistrictName(d.district_name).toLowerCase() === normalizeDistrictName(selectedDistrict.name || '').toLowerCase())
-      )
+    ? districtsList.find((d) => {
+        const metaName = String(d?.district_name ?? '').toLowerCase().trim();
+        const metaCode = String(d?.district_id ?? d?.district_code ?? '').toLowerCase().trim();
+        const targetName = String(selectedDistrict?.name ?? '').toLowerCase().trim();
+        const targetId = String(selectedDistrict?.id ?? '').toLowerCase().trim();
+        return (
+          metaName === targetName ||
+          (metaCode !== '' && metaCode === targetId) ||
+          normalizeDistrictName(d?.district_name).toLowerCase() === normalizeDistrictName(selectedDistrict?.name).toLowerCase()
+        );
+      })
     : null;
 
   const isEmpiricalSelected = !isStatewideTarget && (activeDistrictMeta
@@ -157,9 +167,9 @@ function MainDashboard() {
     setSelectedPersona(null);
 
     try {
+      const endpoint = isStatewideTarget ? '/api/simulate/statewide' : '/api/simulate';
       const payload = isStatewideTarget
         ? {
-            district: 'STATEWIDE',
             simulation_steps: numSteps,
             seed: 42,
             use_gemini: false
@@ -171,7 +181,7 @@ function MainDashboard() {
             use_gemini: useGemini
           };
 
-      const response = await fetch(isStatewideTarget ? '/api/simulate/statewide' : '/api/simulate', {
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -184,10 +194,45 @@ function MainDashboard() {
         throw new Error(errorData.detail || `Server error: ${response.status}`);
       }
 
-      const data = await response.json();
-      setSimulationData(data);
-      if (data?.is_statewide) {
-        setStatewideSimulationData(data);
+      const rawData = await response.json();
+      let normalizedData = rawData;
+
+      if (isStatewideTarget && rawData?.simulation_summary) {
+        const s = rawData.simulation_summary;
+        const districtSummaries = {};
+        for (const d of rawData.district_results || []) {
+          districtSummaries[d.district_name] = {
+            ...d,
+            total_personas: d.allocated_personas,
+            realized_uptake_count: d.realized_beneficiaries,
+            expected_uptake_probability: d.uptake_rate
+          };
+        }
+        normalizedData = {
+          ...rawData,
+          is_statewide: true,
+          aggregate_metrics: {
+            total_personas: s.total_personas,
+            eligible_count: s.eligible_count,
+            ineligible_count: s.ineligible_count,
+            eligibility_rate: s.eligibility_rate,
+            mean_awareness: s.mean_final_awareness,
+            mean_perceived_benefit: s.mean_perceived_benefit,
+            mean_application_probability: s.mean_application_probability,
+            expected_uptake_probability: s.expected_uptake_probability,
+            realized_uptake_count: s.realized_beneficiaries_count,
+            realized_uptake_rate: s.realized_uptake_rate,
+            total_estimated_fee_relief_inr: s.total_estimated_fee_relief_inr,
+            average_fee_relief_per_eligible_inr: s.average_fee_relief_per_eligible_inr
+          },
+          personas: rawData.featured_personas || [],
+          district_summaries: districtSummaries
+        };
+      }
+
+      setSimulationData(normalizedData);
+      if (normalizedData?.is_statewide) {
+        setStatewideSimulationData(normalizedData);
       }
     } catch (err) {
       console.error('Simulation run failed:', err);
@@ -243,7 +288,7 @@ function MainDashboard() {
           <div className="ps-card" style={{ borderLeft: '4px solid var(--accent-terracotta)', marginBottom: '16px' }}>
             <span style={{ fontWeight: 600, color: 'var(--accent-terracotta)' }}>
               {isStatewideTarget
-                ? 'Simulating statewide policy cohort across all 36 districts (1,000 synthetic personas)...'
+                ? 'Simulating statewide policy cohort across all 36 districts...'
                 : `Simulating policy cohort for ${selectedDistrict.name} District...`}
             </span>
           </div>
@@ -438,7 +483,7 @@ function MainDashboard() {
                       margin: '2px 0 0'
                     }}
                   >
-                    {selectedDistrict.name} District Outcomes ({aggregates?.total_personas ?? aggregates?.cohort_size ?? personas.length} synthetic personas)
+                    {selectedDistrict.name} District Results ({personas.length} synthetic personas)
                   </h3>
                   <p
                     style={{
@@ -447,9 +492,7 @@ function MainDashboard() {
                       margin: '4px 0 0'
                     }}
                   >
-                    {personas.length > 0
-                      ? `Displaying ${personas.length} featured persona(s) sampled from ${selectedDistrict.name} during the statewide simulation.`
-                      : `Statewide metrics aggregated from the 1,000-persona cohort. Click "Run Simulation (${selectedDistrict.name})" above to simulate this district's full cohort.`}
+                    Filtered locally from the 36-district statewide simulation run. No additional API call required.
                   </p>
                 </div>
                 <button
@@ -470,15 +513,71 @@ function MainDashboard() {
 
             {aggregates && <KPICards aggregates={aggregates} />}
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '24px', marginTop: '20px' }}>
+            <RiskReport
+              riskReport={simulationData?.risk_report}
+              isStatewide={isStatewideLoaded}
+              selectedDistrictName={isDrillDownActive ? selectedDistrict.name : null}
+              simulationMeta={{
+                scheme_name: simulationData?.metadata?.scheme_name || simulationData?.simulation_metadata?.scheme_name,
+                seed: simulationData?.metadata?.seed ?? simulationData?.simulation_metadata?.seed,
+                simulation_steps: simulationData?.metadata?.simulation_steps ?? simulationData?.simulation_metadata?.simulation_steps,
+              }}
+            />
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', marginTop: '20px' }}>
               <div>
-                <PersonaTable
-                  personas={personas}
-                  onSelectPersona={(p) => setSelectedPersona(p)}
-                />
+                <div className="ps-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', padding: '14px 18px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ fontWeight: 600, fontSize: '15px', color: 'var(--text-primary-light)' }}>
+                      Personas
+                    </span>
+                    <span className="ps-chip ps-chip-support" style={{ fontSize: '12px' }}>
+                      {personas.length} {personas.length === 1 ? 'Persona' : 'Personas'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ps-btn-primary"
+                    aria-expanded={showPersonas}
+                    onClick={() => setShowPersonas((prev) => !prev)}
+                  >
+                    {showPersonas ? 'Hide Personas' : 'View Personas'}
+                  </button>
+                </div>
+                {showPersonas && (
+                  <div style={{ marginTop: '12px' }}>
+                    <PersonaTable
+                      personas={personas}
+                      onSelectPersona={(p) => setSelectedPersona(p)}
+                    />
+                  </div>
+                )}
               </div>
+
               <div>
-                <SocialNetwork interactions={interactions} />
+                <div className="ps-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', padding: '14px 18px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ fontWeight: 600, fontSize: '15px', color: 'var(--text-primary-light)' }}>
+                      AI Persona Interactions
+                    </span>
+                    <span className="ps-chip ps-chip-support" style={{ fontSize: '12px' }}>
+                      {interactions.length} {interactions.length === 1 ? 'Conversation' : 'Conversations'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ps-btn-primary"
+                    aria-expanded={showInteractions}
+                    onClick={() => setShowInteractions((prev) => !prev)}
+                  >
+                    {showInteractions ? 'Hide Conversations' : 'View Conversations'}
+                  </button>
+                </div>
+                {showInteractions && (
+                  <div style={{ marginTop: '12px' }}>
+                    <SocialNetwork interactions={interactions} />
+                  </div>
+                )}
               </div>
             </div>
           </>
@@ -488,7 +587,7 @@ function MainDashboard() {
               Maharashtra 36-District Policy Simulation Engine Active
             </p>
             <p style={{ fontSize: '13px', marginTop: '6px', maxWidth: '540px', margin: '6px auto 0' }}>
-              Click &ldquo;Run Statewide Simulation&rdquo; above to simulate the policy cohort across all 36 districts of Maharashtra (1,000 personas), or select a district on the map for single-district analysis.
+              Click &ldquo;Run Statewide Simulation&rdquo; above to simulate the configured policy cohort across all 36 districts of Maharashtra, or select a district on the map for single-district analysis.
             </p>
           </section>
         )}

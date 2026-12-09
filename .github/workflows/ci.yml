@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - feature/analytics-scenarios
+  pull_request:
+    branches:
+      - feature/analytics-scenarios
+
+jobs:
+  backend-tests:
+    name: Backend & Simulation Tests
+    runs-on: ubuntu-latest
+    env:
+      USE_GEMINI: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run official backend, simulation, and data test suite
+        run: python -m pytest backend/ simulation/ data/ -v
+
+  frontend-checks:
+    name: Frontend Tests & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Run frontend Risk Report tests
+        run: node --test frontend/src/components/RiskReport.test.mjs
+
+      - name: Build frontend production bundle
+        run: npm --prefix frontend run build

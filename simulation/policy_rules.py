@@ -1,3 +1,27 @@
+"""
+Deterministic Policy Rule Engine for Maharashtra Government Scholarship Schemes.
+
+Primary Implementation:
+- Scheme: Rajarshi Chhatrapati Shahu Maharaj Shikshan Shulk Shishyavrutti Yojna (EBC Scheme)
+- Department: Higher & Technical Education Department
+- Implementing Body: Directorate of Technical Education (DTE), Maharashtra State
+- Reference Authorities (Research References - Provisional / Awaiting Local Primary GR Verification):
+  * GR No. शिष्यवृ-२०२४/प्र.क्र.१०५/तांशि-४ (Dated 08 July 2024 - Female & Orphan 100% waiver)
+  * GR No. टीईएम-२०१८/प्र.क्र.३५/तांशि-४ (Dated 31 March 2018 - Income ceiling & male tiered rates)
+  * GR No. टीईएम-२०१६/प्र.क्र.५५९/तांशि-४ (Dated 15 April 2017 & 21 June 2017 - Scheme foundation)
+  * MahaDBT Official Portal Scheme Specifications & Verification Directives
+
+Architectural Mandate:
+- Handles ONLY the DTE Rajarshi Chhatrapati Shahu Maharaj Shikshan Shulk Shishyavrutti Yojna.
+- Alternative scholarship discovery or cross-departmental routing is NOT implemented.
+- Quantitative eligibility and financial fee relief calculations are 100% deterministic code.
+- AI personas and LLM agents NEVER determine statutory eligibility or override calculated benefits.
+- Missing statutory information fails safely and is reported with explicit indeterminate reasons.
+- Strict input type validation: non-numeric, boolean, non-finite (NaN/Inf), and negative values fail safely.
+- Benefits are never awarded to an ineligible applicant (Total Benefit = INR 0.00).
+- Separate calculation of instructional Tuition Fees from University Examination Fees.
+"""
+
 import math
 from dataclasses import dataclass, field
 from enum import Enum
@@ -125,6 +149,21 @@ class FeeComponentBreakdown:
             else:
                 setattr(self, field_name, float(valid_val))
 
+    @property
+    def net_payable_tuition_fee(self) -> float:
+        """Net tuition fee payable by student after applying calculated fee relief."""
+        return round(max(0.0, self.annual_tuition_fee - self.tuition_fee_relief_inr), 2)
+
+    @property
+    def net_payable_exam_fee(self) -> float:
+        """Net examination fee payable by student after applying calculated fee relief."""
+        return round(max(0.0, self.annual_exam_fee - self.exam_fee_relief_inr), 2)
+
+    @property
+    def total_net_payable_fee(self) -> float:
+        """Total net fees payable by student after applying all fee concessions."""
+        return round(max(0.0, (self.annual_tuition_fee + self.annual_exam_fee) - self.total_fee_relief_inr), 2)
+
 
 @dataclass
 class DTEPolicyConfig:
@@ -209,13 +248,29 @@ class PolicyEvaluationResult:
     alternate_scheme_name: Optional[str] = None
     routing_reason: Optional[str] = None
 
+    @property
+    def net_payable_tuition_fee(self) -> float:
+        """Net tuition fee payable after applying tuition relief."""
+        return self.fee_breakdown.net_payable_tuition_fee if self.fee_breakdown else 0.0
+
+    @property
+    def net_payable_exam_fee(self) -> float:
+        """Net examination fee payable after applying exam relief."""
+        return self.fee_breakdown.net_payable_exam_fee if self.fee_breakdown else 0.0
+
+    @property
+    def total_net_payable_fee(self) -> float:
+        """Total net fees payable after applying all relief."""
+        return self.fee_breakdown.total_net_payable_fee if self.fee_breakdown else 0.0
+
 
 class RajarshiShahuPolicyEngine:
     """
     Deterministic rule engine for Rajarshi Chhatrapati Shahu Maharaj
-    Shikshan Shulk Shishyavrutti Yojna (EBC Scholarship Scheme - Maharashtra).
+    Shikshan Shulk Shishyavrutti Yojna (DTE Maharashtra).
 
-    Separates statutory eligibility criteria from configurable PoC benefit estimates.
+    Separates statutory eligibility criteria from deterministic financial benefit calculations.
+    Evaluates ONLY this DTE scheme. Alternative scholarship routing is not implemented.
     """
     SCHEME_NAME: str = "Rajarshi Chhatrapati Shahu Maharaj Shikshan Shulk Shishyavrutti Yojna"
     MAX_INCOME_LIMIT: float = 800000.0            # INR 8,00,000 per annum (PROVISIONAL: GR 31.03.2018)
@@ -744,6 +799,15 @@ class RajarshiShahuPolicyEngine:
         else:
             exam_rate = cfg.male_exam_rate
             fam_inc = getattr(persona, "family_income", 0.0) or 0.0
+
+            # Explicit epistemic marking for male exam-fee relief assumption
+            statutory_notes.append(
+                f"PROVISIONAL ASSUMPTION: Male candidate receives {exam_rate*100:.0f}% Exam Fee reimbursement. "
+                f"Notice: This 50% male exam-fee relief is an UNVERIFIED / PROVISIONAL assumption pending local primary GR confirmation."
+            )
+            benefit_assumptions.append(
+                f"PROVISIONAL ASSUMPTION: 50% examination fee relief for male candidates is provisional and awaiting verified primary GR confirmation."
+            )
 
             # Tier 1: Income <= INR 2.50 Lakh
             if fam_inc <= cfg.income_slab_lower:
